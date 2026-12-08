@@ -53,32 +53,94 @@ func mappingProperty(_ preset: KeyPreset?) -> String {
     return "{\"UserKeyMapping\":[\(entries.joined(separator: ","))]}"
 }
 
-/// Sets the mapping on every Mad Catz HID service (pass nil to clear it) and
-/// returns how many services hidutil updated; 0 means the mouse was not found.
-func setMapping(_ preset: KeyPreset?) -> Int {
+/// Runs hidutil and returns its standard output, or nil if it could not be run.
+func runHidutil(_ arguments: [String]) -> Data? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
-    process.arguments = [
-        "property",
-        "--matching", "{\"VendorID\":0x\(String(madCatzVendorID, radix: 16))}",
-        "--set", mappingProperty(preset),
-    ]
+    process.arguments = arguments
     let pipe = Pipe()
     process.standardOutput = pipe
-    process.standardError = pipe
+    process.standardError = FileHandle.nullDevice
     do {
         try process.run()
     } catch {
         print("Could not run hidutil: \(error.localizedDescription)")
-        return 0
+        return nil
     }
-    let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let output = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
+    return output
+}
+
+/// Sets the mapping on every Mad Catz HID service (pass nil to clear it) and
+/// returns the registry IDs of the services hidutil updated; empty means the
+/// mouse was not found.
+func setMapping(_ preset: KeyPreset?) -> [UInt64] {
+    let output = runHidutil([
+        "property",
+        "--matching", "{\"VendorID\":0x\(String(madCatzVendorID, radix: 16))}",
+        "--set", mappingProperty(preset),
+    ])
 
     // hidutil prints one "<registry id> UserKeyMapping ..." row per service.
-    return output.split(separator: "\n").filter { line in
-        line.contains("UserKeyMapping") && !line.hasPrefix("RegistryID")
-    }.count
+    return String(decoding: output ?? Data(), as: UTF8.self)
+        .split(separator: "\n")
+        .filter { $0.contains("UserKeyMapping") }
+        .compactMap { line in line.split(separator: " ").first.flatMap { UInt64($0, radix: 16) } }
+}
+
+/// How many key mappings each service's keyboard filter is really using, by
+/// registry ID. Reading the property back is not enough: macOS can store the
+/// mapping on a service while its keyboard filter keeps an empty one, and the
+/// buttons then still send 1-7. Returns nil if hidutil's dump cannot be read.
+func activeMappingCounts() -> [UInt64: Int]? {
+    guard let output = runHidutil(["dump", "services"]),
+        let plist = try? PropertyListSerialization.propertyList(from: output, format: nil),
+        let records = (plist as? [String: Any])?["ServiceRecords"] as? [[String: Any]]
+    else { return nil }
+
+    var counts: [UInt64: Int] = [:]
+    for record in records {
+        guard let registryID = (record["IORegistryEntryID"] as? NSNumber)?.uint64Value,
+            let filters = record["ServiceFilterDebug"] as? [[String: Any]]
+        else { continue }
+        for filter in filters {
+            if let mapping = (filter["plugin"] as? [String: Any])?["UserKeyMapping"] as? [Any] {
+                counts[registryID] = mapping.count
+            }
+        }
+    }
+    return counts
+}
+
+enum ApplyOutcome {
+    /// No Mad Catz HID service was found.
+    case notFound
+    /// The keyboard filters of this many services are using the mapping.
+    case active(Int)
+    /// The mapping was set on this many services but could not be checked.
+    case unverified(Int)
+    /// macOS stored the mapping but the keyboard filters are not using it.
+    case inactive
+}
+
+/// Sets the mapping and confirms the keyboard filters picked it up. When they
+/// have not, clearing the mapping and setting it again has made it take.
+func applyMapping(_ preset: KeyPreset) -> ApplyOutcome {
+    for _ in 1...3 {
+        let serviceIDs = setMapping(preset)
+        if serviceIDs.isEmpty { return .notFound }
+
+        Thread.sleep(forTimeInterval: 0.3)
+        guard let counts = activeMappingCounts() else { return .unverified(serviceIDs.count) }
+        let filterCounts = serviceIDs.compactMap { counts[$0] }
+        if filterCounts.isEmpty { return .unverified(serviceIDs.count) }
+        if filterCounts.allSatisfy({ $0 == preset.targets.count }) { return .active(serviceIDs.count) }
+
+        _ = setMapping(nil)
+        Thread.sleep(forTimeInterval: 0.3)
+    }
+    return .inactive
 }
 
 func logLine(_ message: String) {
@@ -91,17 +153,25 @@ var watchPreset: KeyPreset?
 var pendingApply: DispatchWorkItem?
 
 /// The mouse's HID services can register slightly after the device itself
-/// appears, so retry briefly when hidutil finds nothing to update.
+/// appears, so retry briefly when the mapping does not take.
 func applyForWatch(attemptsLeft: Int) {
-    let updated = setMapping(watchPreset)
-    if updated > 0 {
-        logLine("applied '\(watchPreset?.name ?? "")' mapping to \(updated) HID services")
-    } else if attemptsLeft > 0 {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            applyForWatch(attemptsLeft: attemptsLeft - 1)
+    guard let preset = watchPreset else { return }
+    let outcome = applyMapping(preset)
+    switch outcome {
+    case .active(let count):
+        logLine("applied '\(preset.name)' mapping to \(count) HID services, confirmed in effect")
+    case .unverified(let count):
+        logLine("set '\(preset.name)' mapping on \(count) HID services, could not confirm it is in effect")
+    case .notFound, .inactive:
+        if attemptsLeft > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                applyForWatch(attemptsLeft: attemptsLeft - 1)
+            }
+        } else if case .inactive = outcome {
+            logLine("macOS stored the '\(preset.name)' mapping but is not using it")
+        } else {
+            logLine("mouse appeared but no HID service accepted the mapping")
         }
-    } else {
-        logLine("mouse appeared but no HID service accepted the mapping")
     }
 }
 
@@ -136,12 +206,19 @@ func runRemap(_ arguments: [String]) -> Never {
         exit(0)
     }
 
-    let updated = setMapping(preset)
-    if updated == 0 {
+    switch applyMapping(preset) {
+    case .notFound:
         print("No Mad Catz HID device found. Is the mouse plugged in?")
         exit(1)
+    case .inactive:
+        print("macOS stored the '\(preset.name)' mapping but is not using it, so the buttons")
+        print("still send 1-7. Unplug the mouse, plug it back in and run this again.")
+        exit(1)
+    case .unverified(let count):
+        print("Set '\(preset.name)' mapping on \(count) HID services (could not confirm it is in effect):")
+    case .active(let count):
+        print("Applied '\(preset.name)' mapping to \(count) HID services, confirmed in effect:")
     }
-    print("Applied '\(preset.name)' mapping to \(updated) HID services:")
     for (source, target) in zip(mouseKeyUsages, preset.targets) {
         print("  mouse key \(keyboardUsageName(source))  ->  \(targetName(target))")
     }
@@ -150,10 +227,10 @@ func runRemap(_ arguments: [String]) -> Never {
 
 func runUnmap() -> Never {
     let updated = setMapping(nil)
-    if updated == 0 {
+    if updated.isEmpty {
         print("No Mad Catz HID device found. Is the mouse plugged in?")
         exit(1)
     }
-    print("Cleared the mapping on \(updated) HID services; the buttons send 1-7 again.")
+    print("Cleared the mapping on \(updated.count) HID services; the buttons send 1-7 again.")
     exit(0)
 }

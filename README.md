@@ -69,6 +69,11 @@ scripts/uninstall.sh
   Keyboard > Keyboard Shortcuts > Display.
 - The numpad preset avoids system shortcuts entirely, but the buttons then type
   digits in any text field.
+- macOS can store the mapping on the mouse while its keyboard filter keeps an
+  empty one, in which case the buttons still send `1` to `7` although
+  `hidutil property --get` shows the mapping. `remap` therefore checks the
+  filters with `hidutil dump services` and, if they are empty, clears the
+  mapping and sets it again. The cause of the empty filter is not known.
 - The mapping matches the keys the mouse sends, so it assumes the factory
   profile. A profile that sends other keys will not be remapped.
 - The 2.4GHz receiver has not been tested. The tool matches on the Mad Catz
