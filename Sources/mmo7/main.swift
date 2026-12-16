@@ -15,6 +15,7 @@ let usageText = """
           Remap the mouse's 1-7 keys to F14-F19 and Mission Control
           (default) or Keypad 1-7.
           --watch keeps running and reapplies whenever the mouse reconnects.
+          Needs Input Monitoring for the app or agent running it.
 
       unmap
           Remove the mapping so the buttons send 1-7 again.
@@ -36,6 +37,9 @@ case "remap":
     runRemap(arguments)
 case "unmap":
     runUnmap()
+case "check-access":
+    // Used by `remap --watch` to check Input Monitoring in a fresh process.
+    exit(hasInputMonitoring() ? 0 : 1)
 default:
     print(usageText)
     exit(64)

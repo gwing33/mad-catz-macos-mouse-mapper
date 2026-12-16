@@ -57,3 +57,5 @@ EOF
 
 launchctl bootstrap "$domain" "$plist"
 echo "Installed $label with the '$preset' preset. Log: $log_dir/mmo7.log"
+echo "The mapping only takes effect once $bin_dir/mmo7 has Input Monitoring"
+echo "(System Settings > Privacy & Security > Input Monitoring). Check the log."

@@ -54,8 +54,23 @@ scripts/install.sh            # or: scripts/install.sh numpad
 scripts/uninstall.sh
 ```
 
-`sniff` needs Input Monitoring permission for the terminal app running it.
-`remap` needs no permissions.
+The agent logs to `~/Library/Logs/mmo7.log`.
+
+## Input Monitoring
+
+macOS only puts a key mapping into effect when the process responsible for
+setting it has Input Monitoring permission (System Settings > Privacy &
+Security > Input Monitoring). Without it nothing fails: the mapping is stored,
+`hidutil property --get` shows it, and the buttons still send `1` to `7`.
+
+- Run from a terminal, the responsible process is the terminal app, so that
+  app needs the permission. The same goes for `sniff`.
+- Run by the login agent, it is the installed binary, `~/.local/bin/mmo7`.
+  The agent asks for the permission on first run, says so in its log, and
+  applies the mapping as soon as it is granted.
+- The binary is ad-hoc signed, so the grant is tied to that exact build. If
+  `scripts/install.sh` installs a changed build, remove `mmo7` from the Input
+  Monitoring list and add it again.
 
 ## Notes
 
@@ -69,11 +84,9 @@ scripts/uninstall.sh
   Keyboard > Keyboard Shortcuts > Display.
 - The numpad preset avoids system shortcuts entirely, but the buttons then type
   digits in any text field.
-- macOS can store the mapping on the mouse while its keyboard filter keeps an
-  empty one, in which case the buttons still send `1` to `7` although
-  `hidutil property --get` shows the mapping. `remap` therefore checks the
-  filters with `hidutil dump services` and, if they are empty, clears the
-  mapping and sets it again. The cause of the empty filter is not known.
+- Because a mapping can be stored without being in effect, `remap` checks the
+  mouse's keyboard filters with `hidutil dump services` instead of trusting
+  the property it just set.
 - The mapping matches the keys the mouse sends, so it assumes the factory
   profile. A profile that sends other keys will not be remapped.
 - The 2.4GHz receiver has not been tested. The tool matches on the Mad Catz

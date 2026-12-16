@@ -9,6 +9,10 @@ import IOKit.hid
 //
 // The mapping lives in the HID event system, not in the mouse, so it is lost
 // when the mouse is unplugged or the Mac restarts. `--watch` reapplies it.
+//
+// macOS only puts the mapping into effect when the process responsible for
+// setting it has Input Monitoring permission. Without it the mapping is stored
+// and reads back as set, but the buttons keep sending 1-7.
 
 /// Keyboard usages the mouse sends out of the box: top-row 1 through 7.
 let mouseKeyUsages = Array(0x1E...0x24)
@@ -72,6 +76,32 @@ func runHidutil(_ arguments: [String]) -> Data? {
     return output
 }
 
+/// Whether the process responsible for this one has Input Monitoring. Run from
+/// a terminal that is the terminal app; run by launchd it is this binary.
+func hasInputMonitoring() -> Bool {
+    IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+}
+
+/// The same check made in a fresh process (`mmo7 check-access`). The answer
+/// appears to be cached per process (a watcher polling it for days made no
+/// further requests to macOS), so a long-running watcher could otherwise miss
+/// the permission being granted.
+func hasInputMonitoringNow() -> Bool {
+    guard let path = Bundle.main.executablePath else { return hasInputMonitoring() }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = ["check-access"]
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+    } catch {
+        return hasInputMonitoring()
+    }
+    process.waitUntilExit()
+    return process.terminationStatus == 0
+}
+
 /// Sets the mapping on every Mad Catz HID service (pass nil to clear it) and
 /// returns the registry IDs of the services hidutil updated; empty means the
 /// mouse was not found.
@@ -124,24 +154,19 @@ enum ApplyOutcome {
     case inactive
 }
 
-/// Sets the mapping and confirms the keyboard filters picked it up. When they
-/// have not, clearing the mapping and setting it again has made it take.
+/// Sets the mapping and confirms the keyboard filters picked it up.
 func applyMapping(_ preset: KeyPreset) -> ApplyOutcome {
-    for _ in 1...3 {
-        let serviceIDs = setMapping(preset)
-        if serviceIDs.isEmpty { return .notFound }
+    let serviceIDs = setMapping(preset)
+    if serviceIDs.isEmpty { return .notFound }
 
-        Thread.sleep(forTimeInterval: 0.3)
-        guard let counts = activeMappingCounts() else { return .unverified(serviceIDs.count) }
-        let filterCounts = serviceIDs.compactMap { counts[$0] }
-        if filterCounts.isEmpty { return .unverified(serviceIDs.count) }
-        if filterCounts.allSatisfy({ $0 == preset.targets.count }) { return .active(serviceIDs.count) }
-
-        _ = setMapping(nil)
-        Thread.sleep(forTimeInterval: 0.3)
-    }
-    return .inactive
+    Thread.sleep(forTimeInterval: 0.3)
+    guard let counts = activeMappingCounts() else { return .unverified(serviceIDs.count) }
+    let filterCounts = serviceIDs.compactMap { counts[$0] }
+    if filterCounts.isEmpty { return .unverified(serviceIDs.count) }
+    return filterCounts.allSatisfy({ $0 == preset.targets.count }) ? .active(serviceIDs.count) : .inactive
 }
+
+let inputMonitoringHelp = "System Settings > Privacy & Security > Input Monitoring"
 
 func logLine(_ message: String) {
     let formatter = DateFormatter()
@@ -150,37 +175,67 @@ func logLine(_ message: String) {
 }
 
 var watchPreset: KeyPreset?
-var pendingApply: DispatchWorkItem?
+var pendingEnsure: DispatchWorkItem?
+var lastWatchStatus = ""
+var requestedInputMonitoring = false
 
-/// The mouse's HID services can register slightly after the device itself
-/// appears, so retry briefly when the mapping does not take.
-func applyForWatch(attemptsLeft: Int) {
+/// Logs a state the watcher can stay in for a long time only when entering it.
+func noteWatchStatus(_ status: String, _ message: String) {
+    if status == lastWatchStatus { return }
+    lastWatchStatus = status
+    logLine(message)
+}
+
+/// Applies the mapping after the mouse connects. `quickRetries` covers the
+/// mouse's HID services registering slightly after the device itself appears.
+func ensureMapping(quickRetries: Int) {
     guard let preset = watchPreset else { return }
+
+    guard hasInputMonitoringNow() else {
+        let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        noteWatchStatus(
+            "noPermission",
+            "Input Monitoring is not granted to \(path), so macOS ignores the mapping. "
+                + "Grant it in \(inputMonitoringHelp); it is applied as soon as you do.")
+        if !requestedInputMonitoring {
+            requestedInputMonitoring = true
+            // Adds this binary to the Input Monitoring list and prompts the user.
+            DispatchQueue.global().async { _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent) }
+        }
+        // The check is cheap, so poll until the permission is granted.
+        scheduleEnsure(delay: 5, quickRetries: quickRetries)
+        return
+    }
+
     let outcome = applyMapping(preset)
     switch outcome {
     case .active(let count):
+        lastWatchStatus = "active"
         logLine("applied '\(preset.name)' mapping to \(count) HID services, confirmed in effect")
     case .unverified(let count):
+        lastWatchStatus = "unverified"
         logLine("set '\(preset.name)' mapping on \(count) HID services, could not confirm it is in effect")
     case .notFound, .inactive:
-        if attemptsLeft > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                applyForWatch(attemptsLeft: attemptsLeft - 1)
-            }
+        if quickRetries > 0 {
+            scheduleEnsure(delay: 2, quickRetries: quickRetries - 1)
         } else if case .inactive = outcome {
-            logLine("macOS stored the '\(preset.name)' mapping but is not using it")
+            noteWatchStatus("inactive", "macOS stored the '\(preset.name)' mapping but is not using it")
         } else {
-            logLine("mouse appeared but no HID service accepted the mapping")
+            noteWatchStatus("notFound", "mouse is not connected")
         }
     }
 }
 
+func scheduleEnsure(delay: Double, quickRetries: Int) {
+    pendingEnsure?.cancel()
+    let work = DispatchWorkItem { ensureMapping(quickRetries: quickRetries) }
+    pendingEnsure = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+}
+
 let deviceAttachedCallback: IOHIDDeviceCallback = { _, _, _, _ in
-    // One mouse shows up as four HID devices; coalesce them into one apply.
-    pendingApply?.cancel()
-    let work = DispatchWorkItem { applyForWatch(attemptsLeft: 5) }
-    pendingApply = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    // One mouse shows up as four HID devices; scheduling coalesces them.
+    scheduleEnsure(delay: 1, quickRetries: 5)
 }
 
 func runRemap(_ arguments: [String]) -> Never {
@@ -197,7 +252,6 @@ func runRemap(_ arguments: [String]) -> Never {
     if arguments.contains("--watch") {
         watchPreset = preset
         logLine("watching for Mad Catz devices, preset '\(preset.name)'")
-        // The manager is never opened, so this needs no Input Monitoring permission.
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         IOHIDManagerSetDeviceMatching(manager, [kIOHIDVendorIDKey: madCatzVendorID] as CFDictionary)
         IOHIDManagerRegisterDeviceMatchingCallback(manager, deviceAttachedCallback, nil)
@@ -212,7 +266,12 @@ func runRemap(_ arguments: [String]) -> Never {
         exit(1)
     case .inactive:
         print("macOS stored the '\(preset.name)' mapping but is not using it, so the buttons")
-        print("still send 1-7. Unplug the mouse, plug it back in and run this again.")
+        if hasInputMonitoring() {
+            print("still send 1-7. Unplug the mouse, plug it back in and run this again.")
+        } else {
+            print("still send 1-7. Grant Input Monitoring to the app running this command")
+            print("(\(inputMonitoringHelp)), then run this again.")
+        }
         exit(1)
     case .unverified(let count):
         print("Set '\(preset.name)' mapping on \(count) HID services (could not confirm it is in effect):")
